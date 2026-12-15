@@ -1,0 +1,124 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 4fd6c0e..1bbeaed 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -60,6 +60,23 @@ extern "C" uint64_t duplex_htp_count(int i) {
+     return (i >= 0 && i < 2) ? duplex_matmuls[i].load() : 0;
+ }
+ 
++// All completed, DSP-timed MUL_MAT operations, regardless of weight type.
++// These also include probes. Use deltas on the dedicated TTS session when
++// verifying TTS execution; they are separate from the LLM-only counters above.
++static constexpr int duplex_profile_devices = 8;
++static std::atomic<uint64_t> duplex_all_matmuls[duplex_profile_devices]{};
++static std::atomic<uint64_t> duplex_all_mm_usec[duplex_profile_devices]{};
++
++extern "C" uint64_t duplex_htp_matmul_count(int i) {
++    return (i >= 0 && i < duplex_profile_devices)
++        ? duplex_all_matmuls[i].load(std::memory_order_relaxed) : 0;
++}
++
++extern "C" uint64_t duplex_htp_matmul_usec(int i) {
++    return (i >= 0 && i < duplex_profile_devices)
++        ? duplex_all_mm_usec[i].load(std::memory_order_relaxed) : 0;
++}
++
+ static int    opt_arch    = 0; // autodetect
+ static size_t opt_ndev    = 1;
+ static size_t opt_nhvx    = 0; // use all
+@@ -2125,10 +2142,15 @@ struct ggml_hexagon_opqueue {
+             for (uint32_t i = 0; i < rsp.n_ops; i++) {
+                 htp_usec += pd[i].usecs;
+                 const int dev = shm_buf->sess->dev_id;
+-                if (dev >= 0 && dev < 2 && rsp.status == HTP_STATUS_OK &&
++                const bool completed_matmul = rsp.status == HTP_STATUS_OK &&
+                         (opt_opstage & HTP_OPSTAGE_COMPUTE) &&
+                         (pd[i].usecs || pd[i].cycles) && pd[i].opcode == HTP_OP_MUL_MAT &&
+-                        ops[i].op() == GGML_OP_MUL_MAT && ops[i].src0() &&
++                        ops[i].op() == GGML_OP_MUL_MAT;
++                if (completed_matmul && dev >= 0 && dev < duplex_profile_devices) {
++                    duplex_all_matmuls[dev].fetch_add(1, std::memory_order_relaxed);
++                    duplex_all_mm_usec[dev].fetch_add(pd[i].usecs, std::memory_order_relaxed);
++                }
++                if (completed_matmul && dev >= 0 && dev < 2 && ops[i].src0() &&
+                         ops[i].src0()->type == GGML_TYPE_Q4_0 &&
+                         strncmp(ops[i].src0()->name, "blk.", 4) == 0) {
+                     duplex_matmuls[dev].fetch_add(1, std::memory_order_relaxed);
+diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
+index 229e08b..0d4bfac 100644
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -4002,13 +4002,68 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
+     // 如果指定了override值(>=0)，使用它；否则保持与LLM相同的设置
+     if (n_gpu_layers_override >= 0) {
+         model_params.n_gpu_layers = n_gpu_layers_override;
++    }
++
++    const char * tts_device_name = std::getenv("OMNI_TTS_DEVICE");
++    const bool explicit_cpu = tts_device_name && std::strcmp(tts_device_name, "cpu") == 0;
++    if (explicit_cpu && model_params.n_gpu_layers != 0) {
++        LOG_ERR("%s: OMNI_TTS_DEVICE=cpu requires TTS n_gpu_layers=0 (got %d)\n",
++                __func__, model_params.n_gpu_layers);
++        return nullptr;
++    }
++    if (tts_device_name && !explicit_cpu && model_params.n_gpu_layers <= 0) {
++        LOG_ERR("%s: OMNI_TTS_DEVICE=%s requires TTS n_gpu_layers>0 (got %d)\n",
++                __func__, tts_device_name, model_params.n_gpu_layers);
++        return nullptr;
++    }
++
++    if (n_gpu_layers_override == 0 || explicit_cpu) {
+         static ggml_backend_dev_t cpu_only[] = { nullptr };
+-        if (n_gpu_layers_override == 0) {
+-            model_params.devices = cpu_only;
+-            model_params.main_gpu = -1;
+-            model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+-            model_params.use_mmap = true;
++        model_params.devices = cpu_only;
++        model_params.main_gpu = -1;
++        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
++        model_params.use_mmap = true;
++    } else if (tts_device_name) {
++        ggml_backend_dev_t tts_device = ggml_backend_dev_by_name(tts_device_name);
++        if (!tts_device || std::strcmp(ggml_backend_dev_name(tts_device), tts_device_name) != 0) {
++            LOG_ERR("%s: requested exact TTS device %s is unavailable\n", __func__, tts_device_name);
++            return nullptr;
++        }
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(tts_device);
++        if (!reg || std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0) {
++            LOG_ERR("%s: OMNI_TTS_DEVICE=%s is not a Hexagon HTP device\n", __func__, tts_device_name);
++            return nullptr;
++        }
++        if (params->devices.empty()) {
++            LOG_ERR("%s: select LLM devices explicitly before assigning a separate TTS HTP session\n", __func__);
++            return nullptr;
++        }
++        for (ggml_backend_dev_t llm_device : params->devices) {
++            if (!llm_device) {
++                break;
++            }
++            if (llm_device == tts_device) {
++                LOG_ERR("%s: TTS device %s is also assigned to the LLM; use a separate HTP session\n",
++                        __func__, tts_device_name);
++                return nullptr;
++            }
+         }
++
++        // The loader copies device handles, but llama_model::params retains the
++        // devices pointer. Keep each null-terminated list alive and immutable.
++        static std::mutex tts_devices_mutex;
++        static std::unordered_map<ggml_backend_dev_t, std::vector<ggml_backend_dev_t>> tts_device_lists;
++        {
++            std::lock_guard<std::mutex> lock(tts_devices_mutex);
++            auto entry = tts_device_lists.emplace(tts_device, std::vector<ggml_backend_dev_t>{tts_device, nullptr});
++            model_params.devices = entry.first->second.data();
++        }
++        model_params.main_gpu = 0;
++        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
++        model_params.tensor_split = nullptr;
++        model_params.use_mmap = false;
++        LOG_INF("%s: TTS Transformer device=%s n_gpu_layers=%d (dedicated HTP session)\n",
++                __func__, tts_device_name, model_params.n_gpu_layers);
+     }
+     
+     llama_model * model = llama_load_model_from_file(model_path.c_str(), model_params);

@@ -1,0 +1,110 @@
+:root {
+  color-scheme: light;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif;
+  color: #171b32;
+  background: #f7f8fc;
+  --blue: #4744de;
+  --muted: #606980;
+  --line: #dfe3ef;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, dl, dd { margin: 0 }
+body { background: radial-gradient(ellipse at top center, white 0, transparent 80%) }
+main {
+  width: min(100%, 580px);
+  margin: auto;
+  padding: max(18px, env(safe-area-inset-top)) clamp(18px, 5vw, 32px) max(22px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+header, #capture, .actions, button, #backend { display: flex; align-items: center }
+header { gap: 10px; padding-bottom: 16px; border-bottom: 1px solid var(--line) }
+.brand { width: 27px; height: 27px; color: var(--blue) }
+h1 { font: 650 18px/1.3 system-ui, sans-serif; letter-spacing: -.45px; flex-shrink: 0 }
+#backend {
+  margin-left: auto;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#backend::before {
+  content: "";
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9aa0b8;
+}
+.ready #backend::before { background: #119877; box-shadow: 0 0 0 3px #dff5ef }
+#voice {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-block: clamp(24px, 5svh, 46px) clamp(20px, 4svh, 38px);
+}
+.subtitle { color: var(--muted); font-size: 13px; letter-spacing: .08em }
+h2 { margin-top: 10px; font-size: clamp(30px, 8.2vw, 38px); font-weight: 630; letter-spacing: -.03em; line-height: 1.2 }
+canvas { width: 100%; height: clamp(128px, 23svh, 235px) }
+#capture { justify-content: center; font-size: 13px; color: var(--muted); gap: 5px }
+#capture svg, button svg { width: 21px; height: 21px; stroke: currentColor; stroke-width: 1.9; fill: none; stroke-linecap: round }
+#capture svg { width: 16px; height: 16px }
+.active #capture { color: var(--blue) }
+#clock { border-left: 1px solid var(--line); padding-left: 11px; margin-left: 6px }
+.reply {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 16px 18px;
+  box-shadow: 0 5px 16px #263c8804;
+}
+h3, dt { font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: .04em }
+#text { overflow-y: auto; height: clamp(3.4em, 12svh, 6.8em); line-height: 1.7; margin-top: 8px; font-size: 17px; white-space: pre-wrap; overflow-wrap: anywhere }
+#text:empty::after { content: "对话开始后，回复会显示在这里。"; font-size: 15px; color: #747e96 }
+.active #text:empty::after { content: "可以直接说话，等模型开口后也能随时插话。" }
+dl { display: grid; grid-template-columns: 1fr 1.4fr 1fr 1fr; padding-block: clamp(16px, 3svh, 30px) 12px; text-align: center }
+dl div + div { border-left: 1px solid var(--line) }
+dd { margin-top: 3px; font-size: 16px; font-weight: 600 }
+#notice { color: var(--muted); text-align: center; font-size: 13px; margin: 10px 0 16px; line-height: 1.5; overflow-wrap: anywhere }
+#notice.warn, #dropped.warn { color: #ae3b1c }
+.actions { gap: 12px }
+button {
+  border: 0;
+  min-height: 58px;
+  border-radius: 32px;
+  gap: 7px;
+  justify-content: center;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 17px;
+  font-weight: 600;
+  transition: transform .14s;
+  touch-action: manipulation;
+}
+#toggle { flex: 1.9; color: #fff; background: var(--blue) }
+#toggle:enabled { box-shadow: 0 8px 18px #473cc222 }
+#cut { flex: 1; color: #2f3352; background: #e6e9f4 }
+button:disabled { opacity: .52; cursor: default }
+button:enabled:active { transform: scale(.96) }
+button:focus-visible, #text:focus-visible { outline: 3px solid #7c7cf3; outline-offset: 3px }
+.pause, .active .record { display: none }
+.active .pause { display: block; stroke-width: 4 }
+@media (max-height: 710px) {
+  main { padding-block: max(12px, env(safe-area-inset-top)) max(15px, env(safe-area-inset-bottom)) }
+  #voice { padding-block: 18px }
+  canvas { height: 18svh }
+  .reply { padding: 12px 16px }
+  #text { height: 3.4em }
+  #notice { margin: 4px 0 12px }
+  button { min-height: 50px }
+}
+@media (max-height: 460px) and (orientation: landscape) {
+  canvas { height: 17svh }
+  .actions { order: 1 }
+  .reply, dl { order: 2; margin-top: 14px }
+}

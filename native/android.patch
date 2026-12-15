@@ -1,0 +1,624 @@
+diff --git a/ggml/src/ggml-backend-reg.cpp b/ggml/src/ggml-backend-reg.cpp
+index 8165ae2..6985c38 100644
+--- a/ggml/src/ggml-backend-reg.cpp
++++ b/ggml/src/ggml-backend-reg.cpp
+@@ -198,6 +198,7 @@ struct ggml_backend_registry {
+     }
+ 
+     void register_device(ggml_backend_dev_t device) {
++        if (!device) return; // FastRPC session reservation can fail
+         for (auto & dev : devices) {
+             if (dev == device) {
+                 return;
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 48ded82..1bbeaed 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -48,6 +48,35 @@ using intvec  = std::vector<int>;
+ using uintvec = std::vector<unsigned int>;
+ using u32vec  = std::vector<uint32_t>;
+ 
++// Count completed, DSP-timed Q4_0 transformer block matmuls per device.
++static std::atomic<uint64_t> duplex_matmuls[2]{};
++// Diagnostic counters for completed transformer Q4_0 block matmuls only.
++// Per-op DSP timings are accumulated durations, not a utilization estimate.
++static std::atomic<uint64_t> duplex_mm_usec{0}, duplex_short_mm{0};
++extern "C" uint64_t duplex_htp_usec() { return duplex_mm_usec.load(std::memory_order_relaxed); }
++extern "C" uint64_t duplex_htp_short() { return duplex_short_mm.load(std::memory_order_relaxed); }
++
++extern "C" uint64_t duplex_htp_count(int i) {
++    return (i >= 0 && i < 2) ? duplex_matmuls[i].load() : 0;
++}
++
++// All completed, DSP-timed MUL_MAT operations, regardless of weight type.
++// These also include probes. Use deltas on the dedicated TTS session when
++// verifying TTS execution; they are separate from the LLM-only counters above.
++static constexpr int duplex_profile_devices = 8;
++static std::atomic<uint64_t> duplex_all_matmuls[duplex_profile_devices]{};
++static std::atomic<uint64_t> duplex_all_mm_usec[duplex_profile_devices]{};
++
++extern "C" uint64_t duplex_htp_matmul_count(int i) {
++    return (i >= 0 && i < duplex_profile_devices)
++        ? duplex_all_matmuls[i].load(std::memory_order_relaxed) : 0;
++}
++
++extern "C" uint64_t duplex_htp_matmul_usec(int i) {
++    return (i >= 0 && i < duplex_profile_devices)
++        ? duplex_all_mm_usec[i].load(std::memory_order_relaxed) : 0;
++}
++
+ static int    opt_arch    = 0; // autodetect
+ static size_t opt_ndev    = 1;
+ static size_t opt_nhvx    = 0; // use all
+@@ -2112,7 +2141,24 @@ struct ggml_hexagon_opqueue {
+             const htp_prof_desc * pd = (const htp_prof_desc *) p_ptr;
+             for (uint32_t i = 0; i < rsp.n_ops; i++) {
+                 htp_usec += pd[i].usecs;
+-                ggml_hexagon_dump_op_prof(shm_buf->sess->name, ops[i], pd[i].usecs, pd[i].cycles, pd[i].pmu);
++                const int dev = shm_buf->sess->dev_id;
++                const bool completed_matmul = rsp.status == HTP_STATUS_OK &&
++                        (opt_opstage & HTP_OPSTAGE_COMPUTE) &&
++                        (pd[i].usecs || pd[i].cycles) && pd[i].opcode == HTP_OP_MUL_MAT &&
++                        ops[i].op() == GGML_OP_MUL_MAT;
++                if (completed_matmul && dev >= 0 && dev < duplex_profile_devices) {
++                    duplex_all_matmuls[dev].fetch_add(1, std::memory_order_relaxed);
++                    duplex_all_mm_usec[dev].fetch_add(pd[i].usecs, std::memory_order_relaxed);
++                }
++                if (completed_matmul && dev >= 0 && dev < 2 && ops[i].src0() &&
++                        ops[i].src0()->type == GGML_TYPE_Q4_0 &&
++                        strncmp(ops[i].src0()->name, "blk.", 4) == 0) {
++                    duplex_matmuls[dev].fetch_add(1, std::memory_order_relaxed);
++                    duplex_mm_usec.fetch_add(pd[i].usecs, std::memory_order_relaxed);
++                    if (ops[i].src1() && ops[i].src1()->ne[1] < 32)
++                        duplex_short_mm.fetch_add(1, std::memory_order_relaxed);
++                }
++                if (opt_verbose) ggml_hexagon_dump_op_prof(shm_buf->sess->name, ops[i], pd[i].usecs, pd[i].cycles, pd[i].pmu);
+             }
+ 
+             GGML_LOG_DEBUG("ggml-hex: %s profile-batch n-ops %u batch-dur-usec %lld htp-ops-usec %u\n",
+@@ -2149,7 +2195,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
+ 
+         if (rsp.status != HTP_STATUS_OK) {
+             GGML_LOG_ERROR("ggml-hex: %s dspcall : dsp-rsp: %s\n", this->c_name(), status_to_str(rsp.status));
+-            // TODO: handle errors
++            GGML_ABORT("duplex: HTP execution failed");
+         }
+ 
+         op_queue->pop(rsp, dbuf);
+@@ -2366,7 +2412,7 @@ void ggml_hexagon_session::allocate(int dev_id) noexcept(false) {
+ 
+         err = htp_iface_profiler(this->handle, opt_profile, &pmu_conf);
+         if (err != 0) {
+-            GGML_LOG_ERROR("ggml-hex: failed to enable profiling: 0x%08x\n", (unsigned) err);
++            GGML_ABORT("ggml-hex: failed to enable profiling: 0x%08x\n", (unsigned) err);
+         }
+     }
+ 
+@@ -3853,7 +3899,7 @@ template<typename T, int BASE=10> std::string vec_to_str(std::vector<T> v) {
+     std::stringstream ss;
+     ss << std::setbase(BASE) << std::showbase;
+     for (auto i : v) { ss << i << ','; }
+-    auto str = ss.str(); str.pop_back(); // drop last comma
++    auto str = ss.str(); if (!str.empty()) str.pop_back(); // drop last comma
+     return str;
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 623008b..ba91610 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -736,7 +736,7 @@ static void prep_tensors(struct htp_context *ctx, struct htp_buf_desc *bufs, str
+     }
+ }
+ 
+-static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, uint32_t idx, struct htp_op_desc * op) {
++static int proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens, uint32_t idx, struct htp_op_desc * op) {
+     memcpy(octx->op_params, op->params, sizeof(octx->op_params));
+     octx->flags = op->flags;
+     octx->op    = op->opcode;
+@@ -767,7 +767,7 @@ static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens,
+     FARF(HIGH, "prep-dst #%u: data %p size %u : %u:%u:%u:%u", op->dst, (void*) dst->data, dst->size,
+         dst->ne[0], dst->ne[1], dst->ne[3], dst->ne[3]);
+ 
+-    (void) execute_op(octx);
++    const int status = execute_op(octx);
+ 
+     // flush buffers on output
+     hex_l2flush((void *) dst->data, dst->size);
+@@ -775,6 +775,7 @@ static void proc_op_req(struct htp_ops_context * octx, struct htp_tensor *tens,
+ 
+     FARF(HIGH, "post-dst #%u: data %p size %u : %u:%u:%u:%u", op->dst, (void*) dst->data, dst->size,
+         dst->ne[0], dst->ne[1], dst->ne[3], dst->ne[3]);
++    return status;
+ }
+ 
+ #define DSPQUEUE_POLL_TIMEOUT_USEC 100
+@@ -851,6 +852,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
+         octx->n_threads = ctx->n_threads;
+         octx->ctx       = ctx;
+ 
++        int mm_status = HTP_STATUS_OK;
+         for (uint32_t i=0; i < n_ops; i++) {
+             struct profile_data prof;
+ 
+@@ -861,7 +863,8 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
+ 
+             profile_start(ctx->profiler, &prof);
+ 
+-            proc_op_req(octx, tens, i, &ops[i]);
++            const int status = proc_op_req(octx, tens, i, &ops[i]);
++            if (ops[i].opcode == HTP_OP_MUL_MAT && status != HTP_STATUS_OK) mm_status = status;
+ 
+             profile_stop(ctx->profiler, &prof);
+ 
+@@ -877,7 +880,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
+ 
+         struct htp_opbatch_rsp rsp;
+         rsp.id        = req.id;
+-        rsp.status    = HTP_STATUS_OK;
++        rsp.status    = mm_status;
+         rsp.n_bufs    = n_bufs;
+         rsp.n_tensors = n_tens;
+         rsp.n_ops     = n_ops;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index 7036c49..1b18740 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -4499,10 +4499,10 @@ int op_matmul(struct htp_ops_context * octx) {
+ 
+     if (ret != 0) {
+         FARF(HIGH, "HMX matmul failed (ret=%d), falling back to HVX", ret);
+-        return op_matmul(octx);
++        return op_matmul_hvx(octx);
+     }
+ 
+-    return 0;
++    return HTP_STATUS_OK;
+ #endif // HTP_HAS_HMX
+ }
+ 
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 28c7666..8f917a6 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -1345,7 +1345,7 @@ struct llama_moe_slot_runtime::impl {
+ 
+     /// 把已打开的 experts fd 的 F_NOCACHE 拨到 `on`。只改缓存行为，不动数据。
+     void apply_experts_nocache(bool on) {
+-#ifndef _WIN32
++#ifdef F_NOCACHE
+         std::lock_guard<std::mutex> lock(fd_mutex);
+         for (const auto & kv : fds) {
+             if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
+@@ -1372,9 +1372,11 @@ struct llama_moe_slot_runtime::impl {
+         const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+ #else
+         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++#ifdef F_NOCACHE
+         if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
+             moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
+         }
++#endif
+ #endif
+         if (fd < 0) {
+             throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
+diff --git a/tools/omni/CMakeLists.txt b/tools/omni/CMakeLists.txt
+index 7e951ba..07a92f8 100644
+--- a/tools/omni/CMakeLists.txt
++++ b/tools/omni/CMakeLists.txt
+@@ -226,3 +226,4 @@ if(ENABLE_COREML)
+     target_link_libraries  (${TARGET_T2W_ANE_E2E} PRIVATE llama-common omni Threads::Threads)
+     target_compile_features(${TARGET_T2W_ANE_E2E} PRIVATE cxx_std_17)
+ endif()
++include(mobile.cmake)
+diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
+index d3d351b..0d4bfac 100644
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -909,7 +909,7 @@ bool audition_read_binary_file(const char * fname, std::vector<uint8_t> * buf_re
+ }
+ 
+ struct omni_embed * omni_audio_embed_make_with_bytes(audition_ctx * ctx_audio, int n_threads, audition_audio_u8 * audio) {
+-    audition_audio_f32 * res_auds = audition_audio_f32_init();
++    audition_audio_f32 * res_auds = nullptr;
+     // printf("omni_audio_embed_make_with_bytes 1 :\n");
+     if (!audition_audio_preprocess(ctx_audio, audio, &res_auds)) {
+         LOG_ERR("%s: failed to preprocess audio file\n", __func__);
+@@ -4003,6 +4003,68 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
+     if (n_gpu_layers_override >= 0) {
+         model_params.n_gpu_layers = n_gpu_layers_override;
+     }
++
++    const char * tts_device_name = std::getenv("OMNI_TTS_DEVICE");
++    const bool explicit_cpu = tts_device_name && std::strcmp(tts_device_name, "cpu") == 0;
++    if (explicit_cpu && model_params.n_gpu_layers != 0) {
++        LOG_ERR("%s: OMNI_TTS_DEVICE=cpu requires TTS n_gpu_layers=0 (got %d)\n",
++                __func__, model_params.n_gpu_layers);
++        return nullptr;
++    }
++    if (tts_device_name && !explicit_cpu && model_params.n_gpu_layers <= 0) {
++        LOG_ERR("%s: OMNI_TTS_DEVICE=%s requires TTS n_gpu_layers>0 (got %d)\n",
++                __func__, tts_device_name, model_params.n_gpu_layers);
++        return nullptr;
++    }
++
++    if (n_gpu_layers_override == 0 || explicit_cpu) {
++        static ggml_backend_dev_t cpu_only[] = { nullptr };
++        model_params.devices = cpu_only;
++        model_params.main_gpu = -1;
++        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
++        model_params.use_mmap = true;
++    } else if (tts_device_name) {
++        ggml_backend_dev_t tts_device = ggml_backend_dev_by_name(tts_device_name);
++        if (!tts_device || std::strcmp(ggml_backend_dev_name(tts_device), tts_device_name) != 0) {
++            LOG_ERR("%s: requested exact TTS device %s is unavailable\n", __func__, tts_device_name);
++            return nullptr;
++        }
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(tts_device);
++        if (!reg || std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0) {
++            LOG_ERR("%s: OMNI_TTS_DEVICE=%s is not a Hexagon HTP device\n", __func__, tts_device_name);
++            return nullptr;
++        }
++        if (params->devices.empty()) {
++            LOG_ERR("%s: select LLM devices explicitly before assigning a separate TTS HTP session\n", __func__);
++            return nullptr;
++        }
++        for (ggml_backend_dev_t llm_device : params->devices) {
++            if (!llm_device) {
++                break;
++            }
++            if (llm_device == tts_device) {
++                LOG_ERR("%s: TTS device %s is also assigned to the LLM; use a separate HTP session\n",
++                        __func__, tts_device_name);
++                return nullptr;
++            }
++        }
++
++        // The loader copies device handles, but llama_model::params retains the
++        // devices pointer. Keep each null-terminated list alive and immutable.
++        static std::mutex tts_devices_mutex;
++        static std::unordered_map<ggml_backend_dev_t, std::vector<ggml_backend_dev_t>> tts_device_lists;
++        {
++            std::lock_guard<std::mutex> lock(tts_devices_mutex);
++            auto entry = tts_device_lists.emplace(tts_device, std::vector<ggml_backend_dev_t>{tts_device, nullptr});
++            model_params.devices = entry.first->second.data();
++        }
++        model_params.main_gpu = 0;
++        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
++        model_params.tensor_split = nullptr;
++        model_params.use_mmap = false;
++        LOG_INF("%s: TTS Transformer device=%s n_gpu_layers=%d (dedicated HTP session)\n",
++                __func__, tts_device_name, model_params.n_gpu_layers);
++    }
+     
+     llama_model * model = llama_load_model_from_file(model_path.c_str(), model_params);
+     if (model == NULL) {
+@@ -4224,7 +4286,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
+         delete ctx_omni;
+         return NULL;
+     }
+-    ctx_omni->ctx_audio = audition_init(params->apm_model.c_str(), audition_context_params{true, GGML_LOG_LEVEL_INFO});
++    ctx_omni->ctx_audio = audition_init(params->apm_model.c_str(), audition_context_params{false, GGML_LOG_LEVEL_INFO});
+     print_with_timestamp("APM: init from %s\n", params->apm_model.c_str());
+     if (ctx_omni->ctx_audio == nullptr) {
+         LOG_ERR("%s: error: failed to init audition model from %s\n", __func__, params->apm_model.c_str());
+@@ -5626,7 +5688,7 @@ static bool generate_audio_tokens_local_simplex(
+                         ctx_omni->tts_n_past_accumulated, ctx_omni->tts_all_generated_tokens.size());
+     
+     // Save tokens to file if output_dir is specified
+-    if (!output_dir.empty() && !output_audio_tokens.empty()) {
++    if (!ctx_omni->audio_output_cb && !output_dir.empty() && !output_audio_tokens.empty()) {
+         std::string tokens_file = output_dir + "/audio_tokens_chunk_" + std::to_string(chunk_idx) + ".bin";
+         FILE* f = fopen(tokens_file.c_str(), "wb");
+         if (f) {
+@@ -5906,6 +5968,7 @@ static bool generate_audio_tokens_local(
+             
+             {
+                 std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                 ctx_omni->t2w_thread_info->queue.push(t2w_out);
+             }
+             ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -5935,6 +5998,7 @@ static bool generate_audio_tokens_local(
+         
+         {
+             std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++            t2w_out->enqueue_time = std::chrono::steady_clock::now();
+             ctx_omni->t2w_thread_info->queue.push(t2w_out);
+         }
+         ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -5948,7 +6012,7 @@ static bool generate_audio_tokens_local(
+     ctx_omni->tts_n_past_accumulated = n_past_tts;
+     
+     // Save tokens to file if output_dir is specified
+-    if (!output_dir.empty() && !output_audio_tokens.empty()) {
++    if (!ctx_omni->audio_output_cb && !output_dir.empty() && !output_audio_tokens.empty()) {
+         std::string tokens_file = output_dir + "/audio_tokens_chunk_" + std::to_string(chunk_idx) + ".bin";
+         FILE* f = fopen(tokens_file.c_str(), "wb");
+         if (f) {
+@@ -6403,6 +6467,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                         t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
+                         {
+                             std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                            t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                             ctx_omni->t2w_thread_info->queue.push(t2w_out);
+                         }
+                         ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -6470,6 +6535,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                     t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
+                     {
+                         std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                        t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                         ctx_omni->t2w_thread_info->queue.push(t2w_out);
+                     }
+                     ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -6490,6 +6556,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                     t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
+                     {
+                         std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                        t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                         ctx_omni->t2w_thread_info->queue.push(t2w_out);
+                     }
+                     ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -6594,8 +6661,8 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+             }
+             
+             // 🔧 [双工模式] 保存 LLM debug 数据（追加模式，统一放在 llm_debug 目录）
+-            // Save LLM debug data: text, token_ids, hidden_states, and merged embeddings
+-            {
++            // Save LLM debug data only in file mode
++            if (!ctx_omni->audio_output_cb) {
+                 // 1. Save LLM text output (追加模式，只记录纯文本，不记录 special tokens)
+                 {
+                     // 从 llm_text 中过滤掉 special tokens
+@@ -6717,7 +6784,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                 
+ #if !TARGET_OS_IPHONE
+     #if !TARGET_OS_IPHONE
+-            merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
++            if (!ctx_omni->audio_output_cb) merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
+ #endif
+ #endif
+                 
+@@ -6731,6 +6798,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                         t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
+                         {
+                             std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                            t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                             ctx_omni->t2w_thread_info->queue.push(t2w_out);
+                         }
+                         ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -6746,6 +6814,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                         t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
+                         {
+                             std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                            t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                             ctx_omni->t2w_thread_info->queue.push(t2w_out);
+                         }
+                         ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -6794,6 +6863,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+                         t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
+                         {
+                             std::lock_guard<std::mutex> lock(ctx_omni->t2w_thread_info->mtx);
++                            t2w_out->enqueue_time = std::chrono::steady_clock::now();
+                             ctx_omni->t2w_thread_info->queue.push(t2w_out);
+                         }
+                         ctx_omni->t2w_thread_info->cv.notify_one();
+@@ -6805,7 +6875,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+             
+             // 重置 TTS 状态
+ #if !TARGET_OS_IPHONE
+-            merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
++            if (!ctx_omni->audio_output_cb) merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
+ #endif
+             llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
+             if (mem) {
+@@ -7524,7 +7594,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
+                 // Merge all WAV files into a single file
+ #if !TARGET_OS_IPHONE
+     #if !TARGET_OS_IPHONE
+-            merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
++            if (!ctx_omni->audio_output_cb) merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
+ #endif
+ #endif
+                 // Python: end_of_turn = last_id in turn_terminator_token_ids
+@@ -8194,7 +8264,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
+                         uint32_t data_bytes = (uint32_t)(pcm.size() * sizeof(int16_t));
+                         uint32_t riff_size = 36u + data_bytes;
+                         
+-                        FILE* f_wav = fopen(wav_path.c_str(), "wb");
++                        FILE* f_wav = ctx_omni->audio_output_cb ? nullptr : fopen(wav_path.c_str(), "wb");
+                         if (f_wav) {
+                             fwrite("RIFF", 1, 4, f_wav);
+                             fwrite(&riff_size, 4, 1, f_wav);
+@@ -9084,12 +9154,17 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+             std::vector<int32_t> window(token_buffer.begin(), token_buffer.begin() + process_size);
+             
+             // Time the inference
+-            auto t2w_start = std::chrono::high_resolution_clock::now();
++            auto t2w_start = std::chrono::steady_clock::now();
+             
+             std::vector<float> chunk_wav;
+             if (ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav)) {
+-                auto t2w_end = std::chrono::high_resolution_clock::now();
++                auto t2w_end = std::chrono::steady_clock::now();
+                 double t2w_ms = std::chrono::duration<double, std::milli>(t2w_end - t2w_start).count();
++                // One dequeue may yield several windows. Each reports the same oldest-item wait.
++                if (ctx_omni->duplex_mode) {
++                    fprintf(stderr, "PHONE_VOC ms=%.3f samples=%zu wait=%.3f\n",
++                            t2w_ms, chunk_wav.size(), have_enqueue_time ? queue_wait_ms : -1.0);
++                }
+                 
+                 if (!chunk_wav.empty()) {
+                     // Audio output callback (for WS protocol)
+@@ -9117,7 +9192,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+                     uint32_t data_bytes = (uint32_t)(pcm.size() * sizeof(int16_t));
+                     uint32_t riff_size = 36u + data_bytes;
+                     
+-                    FILE* f_wav = fopen(wav_path.c_str(), "wb");
++                    FILE* f_wav = ctx_omni->audio_output_cb ? nullptr : fopen(wav_path.c_str(), "wb");
+                     if (f_wav) {
+                         fwrite("RIFF", 1, 4, f_wav);
+                         fwrite(&riff_size, 4, 1, f_wav);
+@@ -9422,7 +9497,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params *
+         // ---- APM 任务 ----
+         auto apm_task = [&]() -> double {
+             if (!has_aud) return 0.0;
+-            auto t0 = std::chrono::high_resolution_clock::now();
++            auto t0 = std::chrono::steady_clock::now();
+             auto * audio_embeds = omni_audio_embed_make_with_filename(
+                 ctx_omni->ctx_audio, params->cpuparams.n_threads, req->aud_fname);
+             if (audio_embeds != nullptr && audio_embeds->n_pos > 0) {
+@@ -9431,10 +9506,9 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params *
+                             packet->audio_embed.size() * sizeof(float));
+                 omni_embed_free(audio_embeds);
+             } else {
+-                LOG_WRN("Duplex encoder: audio encode returned empty for %s\n",
+-                        req->aud_fname.c_str());
++                GGML_ABORT("duplex: APM failed to encode the input frame");
+             }
+-            auto t1 = std::chrono::high_resolution_clock::now();
++            auto t1 = std::chrono::steady_clock::now();
+             return std::chrono::duration<double, std::milli>(t1 - t0).count();
+         };
+ 
+@@ -9457,6 +9531,7 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params *
+             "[prof] encoder index=%d VPM=%.1fms APM=%.1fms wall=%.1fms parallel_savings=%.1fms\n",
+             req->index, vpm_ms, apm_ms, enc_wall_ms,
+             (vpm_ms + apm_ms) - enc_wall_ms);
++        fprintf(stderr, "PHONE_ENCODER seq=%lld apm=%.3f\n", (long long) req->index, apm_ms);
+ 
+         delete req;
+ 
+@@ -9519,6 +9594,20 @@ static bool duplex_init_emb_cache(omni_context * ctx_omni, common_params * param
+     DuplexPipeline * dup = ctx_omni->duplex;
+     if (dup->emb_cache.initialized) return true;
+ 
++    // The audio-only path needs just <unit>. Avoid loading the 4.77 GB GGUF twice.
++    if (ctx_omni->media_type == 1) {
++        auto & cache = dup->emb_cache;
++        const auto ids = common_tokenize(ctx_omni->ctx_llama, "<unit>", false, true);
++        if (ids.empty()) return false;
++        cache.hidden_size = llama_model_n_embd(ctx_omni->model);
++        std::vector<float> rows(ids.size() * (size_t)cache.hidden_size);
++        if (llama_model_token_embd(ctx_omni->model, ids.data(), (int)ids.size(), rows.data())) return false;
++        cache.text_ntok["<unit>"] = (int)ids.size();
++        cache.text_emb["<unit>"] = std::move(rows);
++        cache.initialized = true;
++        return true;
++    }
++
+     const std::string gguf_path = params ? params->model.path : std::string();
+     if (gguf_path.empty()) {
+         LOG_WRN("duplex_emb_cache: params->model.path is empty\n");
+@@ -9812,7 +9901,7 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
+ // 返回 false 表示内部异常或被 break 打断。
+ // ---------------------------------------------------------------------------
+ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+-                             const std::string & debug_dir, int round_idx) {
++                             const std::string & debug_dir, int round_idx, double & tts_wait_ms) {
+     // ---- 轮次同步（与老 stream_decode 对齐） ----
+     if (round_idx >= 0) {
+         if (ctx_omni->simplex_round_idx != round_idx) {
+@@ -9933,6 +10022,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+                 }
+             }
+ 
++            std::free(hidden_states);  // Copied into chunk_hidden_states above.
+             if (tmp == nullptr) {
+                 LOG_ERR("Duplex decode: llama_loop returned nullptr\n");
+                 break;
+@@ -10037,11 +10127,14 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+             llm_out->is_end_of_turn  = local_is_end_of_turn;
+ 
+             {
++                const auto wait_start = std::chrono::steady_clock::now();
+                 std::unique_lock<std::mutex> lock(ctx_omni->tts_thread_info->mtx);
+                 ctx_omni->tts_thread_info->cv.wait(lock, [&]{
+                     return ctx_omni->tts_thread_info->queue.size()
+                            < (size_t)ctx_omni->tts_thread_info->MAX_QUEUE_SIZE;
+                 });
++                tts_wait_ms += std::chrono::duration<double, std::milli>(
++                    std::chrono::steady_clock::now() - wait_start).count();
+                 // duplex 模式下无论 speek_done 都推送（与老 L9796 一致）
+                 ctx_omni->tts_thread_info->queue.push(llm_out);
+             }
+@@ -10162,6 +10255,7 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
+         dup->llm_cv.notify_all();  // 解锁 duplex_decode 里新来请求的 wait
+         if (!decode_req) continue;
+ 
++        double pre_ms = 0.0;
+         // ---- Phase 1: 消费最多 1 个 prefill packet（如果 encoder 还在途） ----
+         //
+         // 判断"是否有对应的 prefill 在途"的方式：in_flight_prefill 计数。
+@@ -10187,9 +10281,12 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
+ 
+             if (packet) {
+                 // Stage 3: 先试 fused（1 次 llama_decode），失败回退到老 5-7 段路径。
++                const auto pre_start = std::chrono::steady_clock::now();
+                 if (!duplex_do_prefill_one_fused(ctx_omni, params, packet, hidden_size)) {
+                     duplex_do_prefill_one(ctx_omni, params, packet, hidden_size);
+                 }
++                pre_ms = std::chrono::duration<double, std::milli>(
++                    std::chrono::steady_clock::now() - pre_start).count();
+                 delete packet;
+                 dup->in_flight_prefill.fetch_sub(1);
+                 dup->in_flight_cv.notify_all();
+@@ -10198,8 +10295,14 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
+ 
+         // ---- Phase 2: decode ----
+         if (!ctx_omni->break_event.load()) {
++            double tts_wait_ms = 0.0;
++            const auto dec_start = std::chrono::steady_clock::now();
+             bool ok = duplex_do_decode(ctx_omni, params,
+-                                       decode_req->debug_dir, decode_req->round_idx);
++                                       decode_req->debug_dir, decode_req->round_idx, tts_wait_ms);
++            const double dec_ms = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - dec_start).count();
++            fprintf(stderr, "PHONE_STAGE seq=%lld pre=%.3f dec=%.3f tts_wait=%.3f\n",
++                    (long long) decode_req->round_idx, pre_ms, dec_ms, tts_wait_ms);
+             decode_req->ok.store(ok);
+         } else {
+             decode_req->ok.store(false);
+@@ -10415,8 +10518,10 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
+                                 ctx_omni->params->n_batch, &ctx_omni->n_past);
+                 omni_embed_free(audio_embeds);
+             } else {
++                LOG_ERR("duplex: failed to encode reference audio\n");
++                return false;
+             }
+-            
++
+             // Step 3: 评估 suffix (assistant_prompt，包含 <|audio_end|><|im_end|>)
+             eval_string(ctx_omni, ctx_omni->params, assistant_prompt.c_str(), ctx_omni->params->n_batch, &ctx_omni->n_past, false);
+         } else {
+diff --git a/tools/omni/token2wav/token2wav-impl.cpp b/tools/omni/token2wav/token2wav-impl.cpp
+index 6b63616..b7786f1 100644
+--- a/tools/omni/token2wav/token2wav-impl.cpp
++++ b/tools/omni/token2wav/token2wav-impl.cpp
+@@ -2723,7 +2723,7 @@ ggml_tensor * fmModulateUtils::build_modulate(ggml_context * ctx,
+                                               ggml_tensor *  x,
+                                               ggml_tensor *  shift,
+                                               ggml_tensor *  scale) {
+-    return build_modulate(ctx, x, shift, scale);
++    return ::omni::flow_matching::build_modulate(ctx, x, shift, scale);
+ }
+ }  // namespace flow_matching
+ }  // namespace omni
+@@ -8722,6 +8722,7 @@ bool Token2Mel::load_model(const std::string & encoder_gguf,
+         }
+     }
+ 
++    runner_.set_num_threads(threads); // load_from_gguf resets the thread count
+     runner_.set_export_caches_to_host(false);
+ 
+     // CoreML 后端：加载 CoreML 模型
+@@ -9655,7 +9656,7 @@ bool Token2Wav::load_models(const std::string & encoder_gguf,
+                             const std::string & coreml_model_path) {
+     reset_stream();
+ 
+-    constexpr int kDefaultThreads = 8;
++    constexpr int kDefaultThreads = 4;
+     if (!t2m_.load_model(encoder_gguf, flow_matching_gguf, flow_extra_gguf, device_token2mel, kDefaultThreads,
+                          coreml_model_path)) {
+         LOG_ERROR( "Token2Wav.load_models: Token2Mel.load_model failed\n");

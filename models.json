@@ -1,0 +1,42 @@
+{
+  "repo": "openbmb/MiniCPM-o-4_5-gguf",
+  "rev": "47eeee5b877167846601d816a192f9a2ee62fc25",
+  "files": {
+    "MiniCPM-o-4_5-Q4_0.gguf": {
+      "bytes": 4773679904,
+      "sha256": "0df3f51f5d6f2342d302f69f0e5426fe6fa3507368c6a847e3163d75d1440947"
+    },
+    "audio/MiniCPM-o-4_5-audio-F16.gguf": {
+      "bytes": 660167904,
+      "sha256": "d5b188ac7feaf98e17175c3f9bd14bf269301bfd187439fdaa3e3a494fc32ef7"
+    },
+    "token2wav-gguf/encoder.gguf": {
+      "bytes": 151339008,
+      "sha256": "7f8d265da594eaf5e1de2db8f5f1867dbcb0bb75ef5878fadf2952347116f4d0"
+    },
+    "token2wav-gguf/flow_extra.gguf": {
+      "bytes": 13663328,
+      "sha256": "c67611aa7d02500fe395a7798bf0bfdfb55c74d37ba93934ca74d82b4e63f78d"
+    },
+    "token2wav-gguf/flow_matching.gguf": {
+      "bytes": 458250240,
+      "sha256": "eda6069f3edeb5dd3a87fbf2aedb2ddd1b46f3273926c4fcf09b24476a39cab8"
+    },
+    "token2wav-gguf/hifigan2.gguf": {
+      "bytes": 83242816,
+      "sha256": "1b8b3bf5d8d3066aeee4324fdcdd41aefce170d0ee907645858de408d82835c2"
+    },
+    "token2wav-gguf/prompt_cache.gguf": {
+      "bytes": 211613152,
+      "sha256": "81fe6f541ebe0b67db06a1e395df928da47991dc9637c2cf47d6c59d5b979f2c"
+    },
+    "tts/MiniCPM-o-4_5-projector-F16.gguf": {
+      "bytes": 14948640,
+      "sha256": "4b1b5b377358a5e594a304ff6ea5d52df606a9ba7d886c4299d232f0c67dd1fd"
+    },
+    "tts/MiniCPM-o-4_5-tts-F16.gguf": {
+      "bytes": 1157244416,
+      "sha256": "c7be3748a863dd6966ae7eed42600b7f41ca67affb03729ff245247f0e5ea088"
+    }
+  }
+}
