@@ -31,6 +31,7 @@ class PhoneTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<H",data,18)[0],machine)
             if elfclass==1:
                 self.assertEqual(struct.unpack_from("<I",data,36)[0]&255,0x81)
+                self.assertIn(phone.DSP_BUILD_MARKER,data)
             else:
                 self.assertIn(b"libcdsprpc.so",data)
                 self.assertIn(b"GGML_HEXAGON_PROFILE",data)
@@ -52,11 +53,13 @@ class PhoneTests(unittest.TestCase):
                     device=f"HTP{n}" if tts=="npu" else "cpu"
                     layers=99 if tts=="npu" else 0
                     state={"ready":True,"sessions":n,"htp0":4,"htp1":0 if single else 5,"backend":"test",
+                           "build":phone.BUILD_MARKER.decode("ascii"),
                            "npu_sessions":npu_sessions,"tts_backend":device,"tts_gpu_layers":layers,
                            "tts_htp_ops":0,"tts_htp_us":0,"tts_npu_verified":False}
                     with patch.object(phone,"shell") as shell, patch.object(phone,"running",return_value=None), \
                          patch.object(phone,"adb"),patch.object(phone,"bridge"),patch.object(phone.time,"sleep"), \
-                         patch.object(phone,"state",return_value=state),contextlib.redirect_stdout(io.StringIO()):
+                         patch.object(phone,"state",return_value=state),patch.object(phone,"check_deployed"), \
+                         contextlib.redirect_stdout(io.StringIO()):
                         # Loading need not execute TTS. Its counter may legitimately still be zero.
                         self.assertRegex(phone.start(single,tts),r"^[a-f0-9]{48}$")
                         script=shell.call_args.args[0]
@@ -73,15 +76,18 @@ class PhoneTests(unittest.TestCase):
     def test_start_rejects_old_or_mismatched_service(self):
         old={"ready":True,"sessions":2,"htp0":4,"htp1":5,"backend":"test"}
         cpu=dict(old,npu_sessions=2,tts_backend="cpu",tts_gpu_layers=0,
-                 tts_htp_ops=0,tts_htp_us=0,tts_npu_verified=False)
-        for state,message in ((old,"旧版"),(cpu,"不一致")):
+                 tts_htp_ops=0,tts_htp_us=0,tts_npu_verified=False,build=phone.BUILD_MARKER.decode("ascii"))
+        legacy=dict(cpu,build="PHONE_TTS_NPU_V1")
+        wrong=dict(cpu,build=phone.BUILD_MARKER.decode("ascii")+"_unverified")
+        for state,message in ((old,"旧版"),(legacy,"旧版"),(wrong,"不匹配"),(cpu,"不一致")):
             with patch.object(phone,"shell"),patch.object(phone,"running",return_value=None), \
                  patch.object(phone,"adb"),patch.object(phone,"bridge"),patch.object(phone.time,"sleep"), \
-                 patch.object(phone,"state",return_value=state),contextlib.redirect_stdout(io.StringIO()):
+                 patch.object(phone,"state",return_value=state),patch.object(phone,"check_deployed"), \
+                 contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError,message):
                     phone.start(False)
 
-    def make_dist(self, root, legacy=False):
+    def make_dist(self, root, legacy=False, legacy_dsp=False):
         """Synthetic deployment fixture; these bytes are never claimed to be compiled programs."""
         dist=root/"dist"
         for name in phone.FILES:
@@ -91,6 +97,8 @@ class PhoneTests(unittest.TestCase):
                 data=b"synthetic offline deployment fixture\n"
                 if name.endswith("omni-phone") and not legacy:
                     data+=phone.BUILD_MARKER
+                if name.endswith("libggml-htp-v81.so") and not legacy_dsp:
+                    data+=phone.DSP_BUILD_MARKER
                 dst.write_bytes(data)
             else:
                 shutil.copyfile(ROOT/name,dst)
@@ -114,6 +122,13 @@ class PhoneTests(unittest.TestCase):
             (dist/"prebuilt/omni-phone").unlink()
             with patch.object(phone,"ROOT",dist):
                 with self.assertRaisesRegex(RuntimeError,"重新编译"):
+                    phone.check_dist()
+
+    def test_dist_rejects_legacy_dsp_even_with_valid_checksums(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dist=self.make_dist(Path(directory),legacy_dsp=True)
+            with patch.object(phone,"ROOT",dist):
+                with self.assertRaisesRegex(RuntimeError,"旧版 DSP.*重新编译"):
                     phone.check_dist()
 
     def test_offline_layout(self):
@@ -141,7 +156,10 @@ class PhoneTests(unittest.TestCase):
                 if op=="shell":
                     if args[0].endswith("./omni-phone --probe"):
                         return ("PROBE_OK HTP0 Q4_0 test\nPROBE_OK HTP1 Q4_0 test\n"
-                                "PROBE_OK HTP1 F16 test\nPROBE_OK HTP2 F16 test")
+                                "PROBE_OK HTP1 F16 test\nPROBE_OK HTP2 F16 test\n"
+                                "PROBE_OK HTP0 F16_DDR_STRIDED test\n"
+                                "PROBE_OK HTP1 F16_DDR_STRIDED test\n"
+                                "PROBE_OK HTP2 F16_DDR_STRIDED test")
                     return subprocess.run(["sh","-c",args[0]],text=True,capture_output=True,
                                           check=True).stdout.strip()
                 if op=="push":
@@ -180,6 +198,51 @@ class PhoneTests(unittest.TestCase):
                 self.assertEqual(vision.read_bytes(),b"ignored")
                 self.assertEqual(len(list(weights.rglob("*.gguf"))),10)
             self.assertCountEqual(sent,[str(phone.ROOT/name) for name in phone.FILES]*2)
+
+    def test_deployed_hashes_reject_stale_host_or_dsp(self):
+        with self.device() as (base,weights,sent):
+            self.cli("install")
+            phone.check_deployed()
+            for name in ("omni-phone","lib/libggml-htp-v81.so"):
+                file=base/name
+                original=file.read_bytes()
+                file.write_bytes(original+b"stale")
+                with self.assertRaisesRegex(RuntimeError,"SHA256.*不一致"):
+                    phone.check_deployed()
+                file.write_bytes(original)
+            (base/"lib/libggml-htp-v81.so").unlink()
+            with self.assertRaisesRegex(RuntimeError,"无法验证"):
+                phone.check_deployed()
+
+    def test_stale_deployment_fails_before_start_or_probe(self):
+        with patch.object(phone,"running",return_value=None),patch.object(phone,"shell",return_value="") as shell, \
+             patch.object(phone,"check_deployed",side_effect=RuntimeError("SHA256 不一致")), \
+             patch.object(phone,"adb") as adb:
+            with self.assertRaisesRegex(RuntimeError,"SHA256"):
+                phone.start(False)
+            adb.assert_not_called()
+            self.assertFalse(any("service.log" in call.args[0] for call in shell.call_args_list))
+            with self.assertRaisesRegex(RuntimeError,"SHA256"):
+                phone.probe(False,deployed=True)
+            adb.assert_not_called()
+
+    def test_full_logs_without_build_or_running_service(self):
+        with self.device() as (base,weights,sent):
+            base.mkdir()
+            record="PHONE_TTS_CONFIG build=startup\n"+"frame\n"*100+"VTCM-TOO-SMALL\n"
+            (base/"service.log").write_text(record)
+            with patch.object(phone,"ROOT",base/"missing-build"), \
+                 patch.object(phone,"check_dist",side_effect=AssertionError("read-only logs must not check build")), \
+                 patch.object(phone,"running",side_effect=AssertionError("crash logs must not require a live PID")):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.cli("logs","--full")
+                self.assertEqual(output.getvalue(),record)
+                with contextlib.redirect_stdout(io.StringIO()) as tail:
+                    self.cli("logs")
+                self.assertNotIn("startup",tail.getvalue())
+                self.assertIn("VTCM-TOO-SMALL",tail.getvalue())
+            self.assertEqual((base/"service.log").read_text(),record)
+            self.assertEqual(sent,[])
 
     def test_missing_or_invalid_files_abort_before_push(self):
         with self.device() as (base,weights,sent):
@@ -237,19 +300,30 @@ class PhoneTests(unittest.TestCase):
 
     def test_probe_requires_requested_sessions(self):
         ok="PROBE_OK HTP0 Q4_0 4096x128 max_relative_error=0.01"
+        ddr="PROBE_OK HTP0 F16_DDR_STRIDED K=64 N=5 M=2 heads=2:4 batches=2 max_relative_error=0.001"
         with patch.object(phone,"running",return_value=None),patch.object(phone,"shell"), \
-             patch.object(phone,"adb",return_value=ok) as adb,contextlib.redirect_stdout(io.StringIO()):
+             patch.object(phone,"check_deployed"),patch.object(phone,"adb",return_value=ok+"\n"+ddr) as adb, \
+             contextlib.redirect_stdout(io.StringIO()):
             phone.probe(True,deployed=True,tts_backend="cpu")
             with self.assertRaisesRegex(RuntimeError,"HTP1"):
                 phone.probe(False,deployed=True,tts_backend="cpu")
-            adb.return_value=ok+"\n"+ok.replace("HTP0","HTP1")
+            adb.return_value+="\n"+ok.replace("HTP0","HTP1")+"\n"+ddr.replace("HTP0","HTP1")
             phone.probe(False,deployed=True,tts_backend="cpu")
             # LLM Q4 counters are insufficient proof that the F16 TTS session works.
             with self.assertRaisesRegex(RuntimeError,"HTP2.*F16"):
                 phone.probe(False,deployed=True)
             adb.return_value+="\nPROBE_OK HTP2 F16 768x128 max_relative_error=0.0"
+            with self.assertRaisesRegex(RuntimeError,"HTP2.*F16_DDR_STRIDED"):
+                phone.probe(False,deployed=True)
+            adb.return_value+="\n"+ddr.replace("HTP0","HTP2")
             phone.probe(False,deployed=True)
-            adb.return_value=ok+"\nPROBE_OK HTP1 F16 768x128 max_relative_error=0.0"
+            complete=adb.return_value
+            for i in range(3):
+                adb.return_value=complete.replace(ddr.replace("HTP0",f"HTP{i}"),"")
+                with self.assertRaisesRegex(RuntimeError,f"HTP{i}.*F16_DDR_STRIDED"):
+                    phone.probe(False,deployed=True)
+            adb.return_value=(ok+"\nPROBE_OK HTP1 F16 768x128 max_relative_error=0.0\n"+
+                              ddr+"\n"+ddr.replace("HTP0","HTP1"))
             phone.probe(True,deployed=True)
 
     def test_cli_tts_selection_and_layers(self):
@@ -283,6 +357,7 @@ class PhoneTests(unittest.TestCase):
         for tts_device,delta,tts_delta in [("cpu",0,0),("cpu",321,0),("HTP2",321,0),("HTP2",321,37)]:
             expected_pass=bool(delta and (tts_device=="cpu" or tts_delta))
             start={"ready":True,"pending":0,"frame":0,"sessions":2,"htp0":100,"htp1":100,
+                   "build":phone.BUILD_MARKER.decode("ascii"),
                    "speaks":0,"p95_ms":480,"output_drops":0,"error":"",
                    "npu_sessions":2 if tts_device=="cpu" else 3,"tts_backend":tts_device,
                    "tts_gpu_layers":0 if tts_device=="cpu" else 99,"tts_htp_ops":0,"tts_htp_us":0,

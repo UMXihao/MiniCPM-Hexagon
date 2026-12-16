@@ -41,7 +41,7 @@ static uint64_t duplex_htp_matmul_usec(int) { return 0; }
 #endif
 
 // Embedded in /state and the ELF so phone.py cannot deploy the old CPU-only build.
-static constexpr const char * phone_build = "PHONE_TTS_NPU_V1";
+static constexpr const char * phone_build = "PHONE_TTS_NPU_V2_VTCM";
 
 struct PhoneBackends {
     int llm_sessions = 0;

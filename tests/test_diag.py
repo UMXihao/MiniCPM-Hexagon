@@ -38,6 +38,20 @@ PHONE_VOC ms=600.000 samples=24000 wait=20.000
 VmRSS:   654321 kB
 Thermal Status: 2
 """
+CRASH = """PHONE_TTS_CONFIG build=PHONE_TTS_NPU_V2_VTCM device=HTP2 gpu_layers=99 llm_sessions=2 total_sessions=3 token2wav=cpu
+PHONE_BUILD host=PHONE_TTS_NPU_V2_VTCM
+ggml-hex: HTP1 new session : session-id 1 domain-id 3
+PHONE_HTP_VTCM_V2 session 1 started: n-hvx 4 vtcm-size 8388608
+PHONE_HTP_VTCM_ALLOC session=1 requested=8388608 granted=8388608 rctx=1
+load_tensors: HTP1 model buffer size = 123.00 MiB
+llama_context: HTP2 compute buffer size = 42.00 MiB
+PHONE_HTP_OP_FAIL device=HTP1 batch=4 index=3 status=VTCM-TOO-SMALL op=MUL_MAT dims=128,128,1,1
+HTP_MATMUL_VTCM path=hvx needed=9437184 have=8388608 threads=4
+HTP_MATMUL_TENSOR tensor=src0 ne=64,5,2,2 nb=2,128,640,1280
+HTP_MATMUL_LAYOUT path=ddr unsupported_layout=1
+ggml-hex: HTP1 dspcall : dsp-rsp: VTCM-TOO-SMALL
+TTS private text SENTINEL_CRASH
+"""
 
 class ProfileTest(unittest.TestCase):
     def test_legacy(self):
@@ -74,6 +88,31 @@ class ProfileTest(unittest.TestCase):
             diag.analyze(ORIGINAL+ORIGINAL)
         self.assertNotIn('q4_ops',diag.analyze(ORIGINAL.splitlines()[-1])['frames'][0])
 
+    def test_crash_without_completed_frames(self):
+        d=diag.analyze(CRASH)
+        self.assertEqual(d['frames'],[])
+        self.assertEqual(d['groups']['all'],{})
+        self.assertEqual(len(d['diagnostics']),12)
+        report=json.dumps(d)
+        for marker in ('PHONE_TTS_NPU_V2_VTCM','PHONE_HTP_VTCM_ALLOC','PHONE_HTP_OP_FAIL',
+                       'VTCM-TOO-SMALL','model buffer size','compute buffer size',
+                       'HTP_MATMUL_VTCM path=hvx needed=9437184 have=8388608 threads=4',
+                       'HTP_MATMUL_TENSOR tensor=src0 ne=64,5,2,2 nb=2,128,640,1280',
+                       'HTP_MATMUL_LAYOUT path=ddr unsupported_layout=1'):
+            self.assertIn(marker,report)
+        self.assertNotIn('SENTINEL',report)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            diag.show(d)
+        self.assertIn('没有可报告的完整帧性能样本',output.getvalue())
+        self.assertIn('VTCM-TOO-SMALL',output.getvalue())
+
+    def test_diagnostics_preserve_completed_frame_metrics(self):
+        d=diag.analyze(CRASH+ORIGINAL+DETAIL)
+        self.assertEqual(d['groups']['all']['total_ms']['p95'],2457.3)
+        self.assertEqual(d['frames'][3]['decode_other_ms'],769.25)
+        self.assertIn('PHONE_HTP_OP_FAIL',"\n".join(d['diagnostics']))
+        self.assertNotIn('SENTINEL',json.dumps(d))
+
     def test_readonly(self):
         with tempfile.TemporaryDirectory() as td:
             base=Path(td)/"service"
@@ -86,10 +125,18 @@ class ProfileTest(unittest.TestCase):
             for suffix in ['','-diag']:
                 d=Path(str(base)+suffix)
                 d.mkdir()
-                (d/'service.log').write_text(ORIGINAL+DETAIL,encoding='utf-8')
+                (d/'service.log').write_text(ORIGINAL+DETAIL+CRASH,encoding='utf-8')
                 with patch.object(diag,"BASE",str(base)),patch.dict(diag.os.environ,{'ADB':'adb'}), \
                      patch.object(diag.subprocess,'run',side_effect=local):
                     got=diag.device_log(bool(suffix),'TEST')
                     self.assertEqual(len(diag.analyze(got)['frames']),5)
                     self.assertNotIn("SENTINEL",got)
                     self.assertIn('[prof] llm',got)
+                    self.assertIn('PHONE_TTS_CONFIG',got)
+                    self.assertIn('PHONE_HTP_OP_FAIL',got)
+                    self.assertIn('VTCM-TOO-SMALL',got)
+                    self.assertIn('model buffer size',got)
+                    self.assertIn('HTP_MATMUL_VTCM path=hvx needed=9437184 have=8388608 threads=4',got)
+                    self.assertIn('HTP_MATMUL_TENSOR tensor=src0 ne=64,5,2,2 nb=2,128,640,1280',got)
+                    self.assertIn('HTP_MATMUL_LAYOUT path=ddr unsupported_layout=1',got)
+                    self.assertEqual((d/'service.log').read_text(),ORIGINAL+DETAIL+CRASH)

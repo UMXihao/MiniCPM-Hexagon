@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -19,6 +20,15 @@ ENC = re.compile(r"\[prof\] encoder index=(\d+).*?APM=([\d.]+)ms")
 PRE = re.compile(r"\[prof\] llm prefill( \(fused\))? n_past=\d+->\d+ tokens=(-?\d+) ms=([\d.]+)")
 DEC = re.compile(r"\[prof\] llm decode n_past=\d+->\d+ tokens=(-?\d+) ms=([\d.]+) listen=([01])")
 HTP = re.compile(r"\bhtp=(\d+),(\d+)")
+# Keep this expression compatible with both Python re and Android grep -E.
+# Restrict retained text to backend/configuration diagnostics, not generated speech.
+DIAGNOSTIC_PATTERN = (
+    r"PHONE_(TTS_CONFIG|BUILD|HTP_[A-Z0-9_]+|ERROR)([ :]|$)|HTP_MATMUL_[A-Z0-9_]+([ :]|$)|ggml-hex:|"
+    r"GGML_(ABORT|ASSERT)|VTCM-TOO-SMALL|^[ ]*build[ :]|"
+    r"(load_tensors|llama_model_load_tensors|llama_context|llama_kv_cache[^ :]*):.*(buffer|offload|allocat)|"
+    r"ggml_(gallocr|backend)[^ :]*:.*(failed|error|allocat)"
+)
+DIAGNOSTIC = re.compile(DIAGNOSTIC_PATTERN)
 KEYS = {
     "FRAME": "seq speak ms queued pcm", "STAGE": "seq pre dec tts_wait",
     "COST": "seq at before worker kv mm_us small", "ENCODER": "seq apm",
@@ -30,8 +40,9 @@ def device_log(diag, serial):
     base = BASE + ("-diag" if diag else "")
     adb = [os.environ.get("ADB","adb")] + (["-s",serial] if serial else [])
     # Do not fetch session.key, generated text, or arbitrary log lines.
+    pattern = r"PHONE_(FRAME|READY|COST|STAGE|ENCODER|VOC|REJECT) |\[prof\] (encoder|llm) |" + DIAGNOSTIC_PATTERN
     script = rf"""cd {base} && test -r service.log || exit 2
-grep -E 'PHONE_(FRAME|READY|COST|STAGE|ENCODER|VOC|REJECT) |\[prof\] (encoder|llm) ' service.log
+grep -E {shlex.quote(pattern)} service.log
 if [ -r service.pid ]; then
     pid=$(cat service.pid)
     case "$pid" in ''|*[!0-9]*) exit 0;; esac
@@ -62,8 +73,10 @@ def analyze(log):
     frames, stages, costs, enc = {}, {}, {}, {}
     baseline = None
     prof = defaultdict(list)
-    voc, reject, system = [], [], {}
+    voc, reject, system, diagnostics = [], [], {}, []
     for line in log.splitlines():
+        if DIAGNOSTIC.search(line):
+            diagnostics.append(line)
         # Do not join profiler lines by position: the encoders overlap and
         # forced LISTEN returns before the normal decode profiler is logged.
         m = ENC.search(line)
@@ -113,7 +126,7 @@ def analyze(log):
             voc.append(d)
         elif typ=="REJECT":
             reject.append(d)
-    if not frames:
+    if not frames and not diagnostics:
         raise ValueError("未找到完整的 PHONE_FRAME。请先运行一次会话并等待处理完输入。")
     rows=[]
     for i,f in sorted(frames.items()):
@@ -148,10 +161,13 @@ def analyze(log):
     groups={"all":group(rows), "listen_after_3":group([r for r in rows if not r["speak"] and r["seq"]>3]),
             "speak":group([r for r in rows if r["speak"]])}
     data={"groups":groups,"profiler":{k:summary(v) for k,v in prof.items()},"frames":rows,
-          "rejections":reject,"vocoder":voc,"device_snapshot":system}
+          "rejections":reject,"vocoder":voc,"device_snapshot":system,"diagnostics":diagnostics}
     audio_samples=sum(x["samples"] for x in voc)
     if audio_samples:
         data["voc_rtf"]=round(24*sum(x["ms"] for x in voc)/audio_samples,4)
+        for x in voc:
+            print("every voc:", x["ms"], "every sample:", x["samples"])
+        print("VOC_RTF: ", 24*sum(x["ms"] for x in voc) , "/" , audio_samples)
     both=[r for r in rows if "q4_ops" in r and "q4_m_lt_32" in r and r["q4_ops"]>0]
     if both:
         data["q4_short_fraction"]=round(sum(r["q4_m_lt_32"] for r in both)/sum(r["q4_ops"] for r in both),5)
@@ -160,6 +176,13 @@ def analyze(log):
 
 def show(d):
     rows=d["frames"]
+    if d["diagnostics"]:
+        print("启动配置、后端及错误日志")
+        for record in d["diagnostics"]:
+            print(record)
+    if not rows:
+        print("未找到完整的 PHONE_FRAME，保留以上启动/错误信息；没有可报告的完整帧性能样本。")
+        return
     print(f"已完成帧记录 {len(rows)}，其中 SPEAK {sum(r['speak'] for r in rows)}，"
           f"完成时仍有其他输入在途 {sum(r['queued_after']>0 for r in rows)}")
     if len(rows)!=rows[-1]["seq"]:
@@ -197,7 +220,7 @@ def main():
     p.add_argument("--diag",action="store_true",help="选择手机上的单独诊断版目录")
     p.add_argument("--serial",help="ADB 序列号")
     p.add_argument("--file",type=Path,help="改为分析电脑上已有的单次 service.log")
-    p.add_argument("--out",type=Path,help="保存仅含数值的 JSON 报告")
+    p.add_argument("--out",type=Path,help="保存数值和后端/错误日志的 JSON 报告，不含生成语音文本")
     a=p.parse_args()
     if a.file and a.out and a.file.resolve()==a.out.resolve():
         p.error("请勿使用输入日志作为输出路径")

@@ -34,7 +34,8 @@ MODEL_FILES = (
 )
 ADB = [os.environ.get("ADB", "adb")]
 HOST = "127.0.0.1:8765"
-BUILD_MARKER = b"PHONE_TTS_NPU_V1"
+BUILD_MARKER = b"PHONE_TTS_NPU_V2_VTCM"
+DSP_BUILD_MARKER = b"PHONE_HTP_VTCM_V2"
 FILES = {
     "prebuilt/omni-phone": "omni-phone",
     "prebuilt/libggml-htp-v81.so": "lib/libggml-htp-v81.so",
@@ -103,17 +104,32 @@ def check_dist():
         if not (ROOT/path).is_file():
             raise RuntimeError(f"缺少 {path}；请先执行 bash scripts/build.sh docker 或 local 重新编译")
     if BUILD_MARKER not in (ROOT/"prebuilt/omni-phone").read_bytes():
-        raise RuntimeError("检测到旧版 omni-phone，尚不支持独立 TTS NPU 配置；请先重新编译，再执行 install")
+        raise RuntimeError("检测到旧版 omni-phone，缺少 V2 VTCM 修复；请先重新编译，再执行 install")
+    if DSP_BUILD_MARKER not in (ROOT/"prebuilt/libggml-htp-v81.so").read_bytes():
+        raise RuntimeError("检测到旧版 DSP 库，缺少 V2 VTCM 修复；请重新编译 host 和 DSP，再执行 install")
     if not (ROOT/"prebuilt/SHA256SUMS").is_file():
         raise RuntimeError("缺少 prebuilt/SHA256SUMS，请使用 scripts/build.sh 重新编译")
     entries = (ROOT/"prebuilt/SHA256SUMS").read_text().splitlines()
-    names = set()
+    hashes = {}
     for line in entries:
         sha, name = line.split()
         if name not in ("omni-phone","libggml-htp-v81.so") or sha != hashlib.sha256((ROOT/"prebuilt"/name).read_bytes()).hexdigest():
             raise RuntimeError("预编译文件校验失败，请重新解压或编译")
-        names.add(name)
-    if len(names)!=2: raise RuntimeError("预编译文件清单不完整")
+        hashes[FILES["prebuilt/"+name]] = sha
+    if len(hashes)!=2: raise RuntimeError("预编译文件清单不完整")
+    return hashes
+
+
+def check_deployed():
+    """Require the installed host/DSP pair to match the verified local build."""
+    expected = check_dist()
+    try:
+        report = shell(f"cd {BASE} && sha256sum omni-phone lib/libggml-htp-v81.so")
+        actual = {name:sha for sha,name in (line.split() for line in report.splitlines())}
+    except (ValueError,subprocess.SubprocessError) as exc:
+        raise RuntimeError("无法验证手机上的 host/DSP 文件；请先执行 install，保留已有日志可用 logs --full") from exc
+    if actual != expected:
+        raise RuntimeError("手机上的 host/DSP SHA256 与本地 V2 编译产物不一致；请先执行 install，保留已有日志可用 logs --full")
 
 
 def execution_config(one, tts_backend="npu", tts_gpu_layers=99):
@@ -199,13 +215,15 @@ def deploy(probe_only=False):
         if not probe_only or src.startswith("prebuilt/"):
             adb("push", ROOT/src, f"{BASE}/{dest}", timeout=120)
     shell(f"cd {BASE} && chmod 700 omni-phone lib/libggml-htp-v81.so")
+    check_deployed()
 
 
 def probe(one, deployed=False, tts_backend="npu", tts_gpu_layers=99):
     """Check LLM Q4_0 and, if requested, TTS F16 without any model files."""
-    llm_sessions, _, tts_device, _ = execution_config(one, tts_backend, tts_gpu_layers)
+    llm_sessions, npu_sessions, tts_device, _ = execution_config(one, tts_backend, tts_gpu_layers)
     if not deployed:
         deploy(probe_only=True)
+    check_deployed()
     script=f"""cd {BASE} || exit 1
 {environment(one, tts_backend, tts_gpu_layers)}
 ./omni-phone --probe"""
@@ -220,6 +238,9 @@ def probe(one, deployed=False, tts_backend="npu", tts_gpu_layers=99):
             raise RuntimeError(f"没有收到 HTP{i} 的自检结果")
     if tts_backend == "npu" and f"PROBE_OK {tts_device} F16 " not in report:
         raise RuntimeError(f"没有收到 TTS 专用 {tts_device} 的 F16 自检结果，请检查新程序和会话配置")
+    for i in range(npu_sessions):
+        if f"PROBE_OK HTP{i} F16_DDR_STRIDED " not in report:
+            raise RuntimeError(f"没有收到 HTP{i} 的 F16_DDR_STRIDED 自检结果，请检查 V2 host/DSP 编译产物")
 
 
 @contextlib.contextmanager
@@ -271,8 +292,8 @@ def launch(key):
 
 def require_tts_state(s):
     required = {"npu_sessions", "tts_backend", "tts_gpu_layers", "tts_htp_ops", "tts_htp_us", "tts_npu_verified"}
-    if not required.issubset(s):
-        raise RuntimeError("手机返回旧版服务状态，无法验证 TTS NPU；请 stop，重新编译并 install 后再运行")
+    if not required.issubset(s) or s.get("build") != BUILD_MARKER.decode("ascii"):
+        raise RuntimeError("手机返回旧版或不匹配的服务 build，无法验证 V2 TTS NPU；请 stop，重新编译并 install 后再运行")
 
 
 def start(one, tts_backend="npu", tts_gpu_layers=99):
@@ -285,6 +306,7 @@ case "$p" in ""|*[!0-9]*) exit 0;; esac
 if [ "$(readlink /proc/$p/exe)" = "$PWD/omni-phone" ]; then echo busy; fi""")
     if old == "busy":
         raise RuntimeError("原版仍在运行，请先在原版工程目录执行 python3 scripts/phone.py stop")
+    check_deployed()
     key = secrets.token_hex(24)
     with tempfile.TemporaryDirectory() as td:
         f=Path(td)/"session.key"
@@ -398,14 +420,16 @@ def smoke(http, out):
     if not report["frame_budget_pass"]: print("未满足每秒一帧的处理预算，请检查积压和音频连续性。")
 
 
-def logs():
-    print(shell(f"cd {BASE} && tail -n 70 service.log"))
+def logs(full=False):
+    command = "cat service.log" if full else "tail -n 70 service.log"
+    print(shell(f"cd {BASE} && {command}"))
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("action",choices=["doctor","probe","install","quickstart","run","open","stop","logs","smoke","status"])
     p.add_argument("--serial",help="adb devices 中的序列号")
+    p.add_argument("--full",action="store_true",help="配合 logs 输出完整现存 service.log，服务崩溃后仍可使用")
     p.add_argument("--device-model-dir", "--dir", default=MODEL_DIR, metavar="PATH",
                    help=f"手机上的 GGUF 根目录，默认为 {MODEL_DIR}")
     p.add_argument("--single",action="store_true",help="LLM 仅用 HTP0，卸载 14 层；NPU TTS 另用 HTP1")
@@ -419,7 +443,7 @@ def main():
     if args.serial: ADB.extend(["-s",args.serial])
     a=args.action
     if a=="stop": return stop()
-    if a=="logs": return logs()
+    if a=="logs": return logs(args.full)
     if a=="open": return launch(read_key())
     if a=="status":
         with bridge(read_key()) as http:
@@ -446,7 +470,8 @@ def main():
                 finally: stop()
             else: launch(key)
         except Exception:
-            print("请用 python3 scripts/phone.py logs 查看错误，重试前先执行 stop。",file=sys.stderr)
+            print("请先用 python3 scripts/phone.py logs --full > service.log 保存完整错误和启动信息；"
+                  "再次 run 会覆盖手机日志，重试前先执行 stop。",file=sys.stderr)
             raise
 
 if __name__=="__main__":
