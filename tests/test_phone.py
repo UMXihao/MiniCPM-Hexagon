@@ -52,7 +52,7 @@ class PhoneTests(unittest.TestCase):
                     npu_sessions=n+(tts=="npu")
                     device=f"HTP{n}" if tts=="npu" else "cpu"
                     layers=99 if tts=="npu" else 0
-                    state={"ready":True,"sessions":n,"htp0":4,"htp1":0 if single else 5,"backend":"test",
+                    state={"ready":True,"sessions":n,"htp0":4,"htp1":0 if single else 5,"backend":"test","contention_mode":"off",
                            "build":phone.BUILD_MARKER.decode("ascii"),
                            "npu_sessions":npu_sessions,"tts_backend":device,"tts_gpu_layers":layers,
                            "tts_htp_ops":0,"tts_htp_us":0,"tts_npu_verified":False}
@@ -156,6 +156,7 @@ class PhoneTests(unittest.TestCase):
                 if op=="shell":
                     if args[0].endswith("./omni-phone --probe"):
                         return ("PROBE_OK HTP0 Q4_0 test\nPROBE_OK HTP1 Q4_0 test\n"
+                                "PROBE_OK HTP0 VTCM_V3 test\nPROBE_OK HTP1 VTCM_V3 test\nPROBE_OK HTP2 VTCM_V3 test\n"
                                 "PROBE_OK HTP1 F16 test\nPROBE_OK HTP2 F16 test\n"
                                 "PROBE_OK HTP0 F16_DDR_STRIDED test\n"
                                 "PROBE_OK HTP1 F16_DDR_STRIDED test\n"
@@ -299,7 +300,7 @@ class PhoneTests(unittest.TestCase):
             self.assertTrue((base/"runtime/models").samefile(other))
 
     def test_probe_requires_requested_sessions(self):
-        ok="PROBE_OK HTP0 Q4_0 4096x128 max_relative_error=0.01"
+        ok="PROBE_OK HTP0 Q4_0 4096x128 max_relative_error=0.01\nPROBE_OK HTP0 VTCM_V3 test"
         ddr="PROBE_OK HTP0 F16_DDR_STRIDED K=64 N=5 M=2 heads=2:4 batches=2 max_relative_error=0.001"
         with patch.object(phone,"running",return_value=None),patch.object(phone,"shell"), \
              patch.object(phone,"check_deployed"),patch.object(phone,"adb",return_value=ok+"\n"+ddr) as adb, \
@@ -316,6 +317,9 @@ class PhoneTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"HTP2.*F16_DDR_STRIDED"):
                 phone.probe(False,deployed=True)
             adb.return_value+="\n"+ddr.replace("HTP0","HTP2")
+            with self.assertRaisesRegex(RuntimeError,"HTP2.*VTCM_V3"):
+                phone.probe(False,deployed=True)
+            adb.return_value+="\nPROBE_OK HTP2 VTCM_V3 test"
             phone.probe(False,deployed=True)
             complete=adb.return_value
             for i in range(3):
@@ -323,16 +327,16 @@ class PhoneTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,f"HTP{i}.*F16_DDR_STRIDED"):
                     phone.probe(False,deployed=True)
             adb.return_value=(ok+"\nPROBE_OK HTP1 F16 768x128 max_relative_error=0.0\n"+
-                              ddr+"\n"+ddr.replace("HTP0","HTP1"))
+                              ddr+"\n"+ddr.replace("HTP0","HTP1")+"\nPROBE_OK HTP1 VTCM_V3 test")
             phone.probe(True,deployed=True)
 
     def test_cli_tts_selection_and_layers(self):
         with patch.object(phone,"check_phone"),patch.object(phone,"prepare_runtime"), \
              patch.object(phone,"start",return_value="key") as start,patch.object(phone,"launch"):
             self.cli("run","--tts-backend","cpu")
-            start.assert_called_with(False,"cpu",99)
+            start.assert_called_with(False,"cpu",99,"off",[])
             self.cli("run","--single","--tts-gpu-layers","8")
-            start.assert_called_with(True,"npu",8)
+            start.assert_called_with(True,"npu",8,"off",[])
         for value in ("0","-1","2147483648"):
             with patch.object(phone,"check_phone") as check,contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as e:

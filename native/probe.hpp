@@ -177,16 +177,33 @@ static int phone_probe() {
     try {
 #ifdef PHONE_HTP
         const auto config = phone_backends();
+        phone_resource::start(phone_resource::TRACE,nullptr,nullptr,config.llm_sessions,config.tts_session);
         for (int i=0;i<config.llm_sessions;i++) {
             const std::string name = "HTP" + std::to_string(i);
+            phone_resource::Span span(phone_resource::LLM);
             probe_device(name.c_str());
             probe_f16_ddr_strided(name.c_str());
+            span.finish(true);
         }
         if (config.tts_session >= 0) {
+            phone_resource::Span span(phone_resource::TTS);
             probe_device(config.tts_device.c_str(),GGML_TYPE_F16,1);
             probe_device(config.tts_device.c_str(),GGML_TYPE_F16,8);
             probe_f16_ddr_strided(config.tts_device.c_str());
+            span.finish(true);
         }
+        auto & resources = phone_resource::registry();
+        std::lock_guard<std::mutex> guard(resources.mu);
+        for (int i=0;i<config.npu_sessions;++i) {
+            const auto & d = resources.devices[i];
+            if (!d.batches || !d.ops || !d.requested || !d.granted || !d.ddr_ops ||
+                    d.hvx_peak > d.granted || resources.unassigned)
+                throw std::runtime_error("missing/invalid V3 VTCM telemetry for HTP"+std::to_string(i));
+            using U = unsigned long long;
+            printf("PROBE_OK HTP%d VTCM_V3 requested=%llu granted=%llu hvx_peak=%llu ddr_ops=%llu\n",
+                   i,U(d.requested),U(d.granted),U(d.hvx_peak),U(d.ddr_ops));
+        }
+        fflush(stdout);
 #else
         probe_device("CPU");
         probe_device("CPU",GGML_TYPE_F16,1);

@@ -17,6 +17,11 @@ import tempfile
 import threading
 import time
 import wave
+if __package__:
+    from . import contention, duplex_diag
+else:
+    import contention
+    import duplex_diag
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "/data/local/tmp/minicpm45-v81-diag"
@@ -34,8 +39,15 @@ MODEL_FILES = (
 )
 ADB = [os.environ.get("ADB", "adb")]
 HOST = "127.0.0.1:8765"
-BUILD_MARKER = b"PHONE_TTS_NPU_V2_VTCM"
-DSP_BUILD_MARKER = b"PHONE_HTP_VTCM_V2"
+BUILD_MARKER = b"PHONE_TTS_NPU_V3_CONTENTION"
+DSP_BUILD_MARKER = b"PHONE_HTP_CONTENTION_V3"
+TRACE_INCOMPLETE = 3
+
+
+class TraceIncomplete(RuntimeError):
+    """Replay succeeded but the diagnostic stream could not be reconciled."""
+
+
 FILES = {
     "prebuilt/omni-phone": "omni-phone",
     "prebuilt/libggml-htp-v81.so": "lib/libggml-htp-v81.so",
@@ -102,13 +114,13 @@ def ensure_idle():
 def check_dist():
     for path in FILES:
         if not (ROOT/path).is_file():
-            raise RuntimeError(f"缺少 {path}；请先执行 bash scripts/build.sh docker 或 local 重新编译")
+            raise RuntimeError(f"缺少 {path}；请先执行 bash scripts/build.sh local 重新编译")
     if BUILD_MARKER not in (ROOT/"prebuilt/omni-phone").read_bytes():
-        raise RuntimeError("检测到旧版 omni-phone，缺少 V2 VTCM 修复；请先重新编译，再执行 install")
+        raise RuntimeError("检测到旧版 omni-phone，缺少 V3 争用采集；请先重新编译，再执行 install")
     if DSP_BUILD_MARKER not in (ROOT/"prebuilt/libggml-htp-v81.so").read_bytes():
-        raise RuntimeError("检测到旧版 DSP 库，缺少 V2 VTCM 修复；请重新编译 host 和 DSP，再执行 install")
+        raise RuntimeError("检测到旧版 DSP 库，缺少 V3 争用采集；请重新编译 host 和 DSP，再执行 install")
     if not (ROOT/"prebuilt/SHA256SUMS").is_file():
-        raise RuntimeError("缺少 prebuilt/SHA256SUMS，请使用 scripts/build.sh 重新编译")
+        raise RuntimeError("缺少 prebuilt/SHA256SUMS，请使用 bash scripts/build.sh local 重新编译")
     entries = (ROOT/"prebuilt/SHA256SUMS").read_text().splitlines()
     hashes = {}
     for line in entries:
@@ -129,7 +141,7 @@ def check_deployed():
     except (ValueError,subprocess.SubprocessError) as exc:
         raise RuntimeError("无法验证手机上的 host/DSP 文件；请先执行 install，保留已有日志可用 logs --full") from exc
     if actual != expected:
-        raise RuntimeError("手机上的 host/DSP SHA256 与本地 V2 编译产物不一致；请先执行 install，保留已有日志可用 logs --full")
+        raise RuntimeError("手机上的 host/DSP SHA256 与本地 V3 编译产物不一致；请先执行 install，保留已有日志可用 logs --full")
 
 
 def execution_config(one, tts_backend="npu", tts_gpu_layers=99):
@@ -144,13 +156,25 @@ def execution_config(one, tts_backend="npu", tts_gpu_layers=99):
             tts_gpu_layers if tts_backend == "npu" else 0)
 
 
-def environment(one, tts_backend="npu", tts_gpu_layers=99):
+def measurement_config(mode, counters):
+    if mode not in contention.MODES:
+        raise RuntimeError("未知争用模式")
+    if counters and mode == "off":
+        raise RuntimeError("--ddr-counter 需要启用 --contention")
+    if (len(counters) > 2 or len(set(counters)) != len(counters) or
+            any(not re.fullmatch(r"/sys/[-a-zA-Z0-9_./:@]+", p) or ".." in p for p in counters)):
+        raise RuntimeError("--ddr-counter 只接受一至两个不同的 /sys/ 累计字节计数器路径")
+    return f"export OMNI_CONTENTION={mode} OMNI_DDR_COUNTERS={shlex.quote(','.join(counters))}"
+
+
+def environment(one, tts_backend="npu", tts_gpu_layers=99, mode="off", counters=()):
     llm_sessions, npu_sessions, tts_device, layers = execution_config(one, tts_backend, tts_gpu_layers)
     return f"""export LD_LIBRARY_PATH="$PWD/lib"
 export ADSP_LIBRARY_PATH="$PWD/lib"
 export OMNI_LLM_NDEV={llm_sessions}
 export GGML_HEXAGON_NDEV={npu_sessions}
 export OMNI_TTS_DEVICE={tts_device} OMNI_TTS_GPU_LAYERS={layers}
+{measurement_config(mode, counters)}
 export GGML_HEXAGON_PROFILE=1 GGML_HEXAGON_OPSTAGE=3 GGML_HEXAGON_HOSTBUF=1
 export GGML_HEXAGON_VERBOSE=0 OMNI_VOC_DEVICE=cpu"""
 
@@ -240,7 +264,10 @@ def probe(one, deployed=False, tts_backend="npu", tts_gpu_layers=99):
         raise RuntimeError(f"没有收到 TTS 专用 {tts_device} 的 F16 自检结果，请检查新程序和会话配置")
     for i in range(npu_sessions):
         if f"PROBE_OK HTP{i} F16_DDR_STRIDED " not in report:
-            raise RuntimeError(f"没有收到 HTP{i} 的 F16_DDR_STRIDED 自检结果，请检查 V2 host/DSP 编译产物")
+            raise RuntimeError(f"没有收到 HTP{i} 的 F16_DDR_STRIDED 自检结果，请检查 V3 host/DSP 编译产物")
+    for i in range(npu_sessions):
+        if f"PROBE_OK HTP{i} VTCM_V3 " not in report:
+            raise RuntimeError(f"没有收到 HTP{i} 的 VTCM_V3 采集结果，请检查 host/DSP 配套版本")
 
 
 @contextlib.contextmanager
@@ -293,11 +320,12 @@ def launch(key):
 def require_tts_state(s):
     required = {"npu_sessions", "tts_backend", "tts_gpu_layers", "tts_htp_ops", "tts_htp_us", "tts_npu_verified"}
     if not required.issubset(s) or s.get("build") != BUILD_MARKER.decode("ascii"):
-        raise RuntimeError("手机返回旧版或不匹配的服务 build，无法验证 V2 TTS NPU；请 stop，重新编译并 install 后再运行")
+        raise RuntimeError("手机返回旧版或不匹配的服务 build，无法验证 V3 TTS NPU；请 stop，重新编译并 install 后再运行")
 
 
-def start(one, tts_backend="npu", tts_gpu_layers=99):
+def start(one, tts_backend="npu", tts_gpu_layers=99, mode="off", counters=()):
     llm_sessions, npu_sessions, tts_device, layers = execution_config(one, tts_backend, tts_gpu_layers)
+    env = environment(one, tts_backend, tts_gpu_layers, mode, counters)
     ensure_idle()
     # Both builds bind device loopback port 8765. Leave the original service alone.
     old = shell("""cd /data/local/tmp/minicpm45-v81 2>/dev/null || exit 0
@@ -316,7 +344,7 @@ if [ "$(readlink /proc/$p/exe)" = "$PWD/omni-phone" ]; then echo busy; fi""")
 test -x ./omni-phone && test -r ./lib/libggml-htp-v81.so || exit 1
 umask 077
 chmod 600 session.key
-{environment(one, tts_backend, tts_gpu_layers)}
+{env}
 cd runtime || exit 1
 nohup ../omni-phone --serve </dev/null >../service.log 2>&1 &
 echo $! >../service.pid
@@ -336,7 +364,9 @@ echo $! >../service.pid
                             s["tts_gpu_layers"] != layers):
                         raise RuntimeError(f"TTS 配置与请求不一致：请求 {tts_device} / {layers} 层，"
                                            f"手机返回 {s['tts_backend']} / {s['tts_gpu_layers']} 层；请重新编译并 install")
-                    print(f"已就绪 {s['backend']}，启动预填充计数 {s['htp0']} / {s['htp1']}",flush=True)
+                    if s.get("contention_mode") != mode or s.get("ddr_counters",0) != len(counters):
+                        raise RuntimeError("争用模式或 DDR 计数器数量与请求不一致，请检查部署")
+                    print(f"已就绪 {s['backend']}，启动预填充计数 {s['htp0']} / {s['htp1']}，争用模式 {mode}",flush=True)
                     if tts_backend == "npu":
                         print(f"TTS Transformer 配置 {tts_device} / {layers} 层，DSP 计数 {s['tts_htp_ops']}；"
                               "首次 SPEAK 后由 smoke 验证计数增量。Token2Wav 仍在 CPU。", flush=True)
@@ -382,9 +412,19 @@ def smoke(http, out):
                 elif code!=202: raise RuntimeError("手机未接受输入")
                 if faults: raise RuntimeError(faults[0])
         deadline=time.monotonic()+90
+        quiet_counts=None
         while True:
             s=state(http)
-            if not s["pending"] and chunks and time.monotonic()-t0-events[-1]>5: break
+            if (not s["pending"] and not s.get("measured_in_flight") and chunks
+                    and time.monotonic()-t0-events[-1]>5):
+                # Native counters advance just before the SPAN and DSP lines
+                # are printed. Require two idle snapshots for measured runs.
+                counts=s.get("measured_calls")
+                if counts is None or counts == quiet_counts:
+                    break
+                quiet_counts=counts
+            else:
+                quiet_counts=None
             if time.monotonic()>deadline: break
             time.sleep(.4)
     finally:
@@ -418,6 +458,36 @@ def smoke(http, out):
         raise RuntimeError("未通过 TTS NPU 执行验证：配置发生变化或没有实际 DSP 计数增量，请检查 report.json 和日志")
     if not valid: raise RuntimeError("未通过语音回放测试，请检查 report.json 和日志")
     if not report["frame_budget_pass"]: print("未满足每秒一帧的处理预算，请检查积压和音频连续性。")
+    return report
+
+
+def capture(out, serial, mode, report):
+    """Capture structured diagnostics before a new launch replaces service.log."""
+    out.mkdir(parents=True, exist_ok=True)
+    audit = None
+    for attempt in range(2):
+        log = duplex_diag.device_log(True,serial)
+        data = duplex_diag.analyze(log)
+        d = data.get("contention")
+        if not report or not d or not d.get("config"):
+            break
+        audit = contention.audit(d,report)
+        data["trace_audit"] = audit
+        if audit["complete"] or attempt:
+            break
+        # Re-read the same log once. Never concatenate snapshots or add
+        # synthetic spans for a missing DSP partner.
+        time.sleep(.5)
+    (out/"events.log").write_text(contention.event_log(log), encoding="utf-8")
+    (out/"diag.json").write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+    if not report:
+        return
+    if not d or not d["config"] or d["config"]["mode"] != mode or report.get("contention_mode") != mode:
+        raise RuntimeError("未收到匹配的争用记录，请检查 diag.json")
+    contention.show_audit(audit)
+    if not audit["complete"]:
+        raise TraceIncomplete(f"争用样本不完整，回放成功，诊断保存在 {out}/diag.json")
+    contention.show(d)
 
 
 def logs(full=False):
@@ -437,7 +507,20 @@ def main():
                    help="TTS Transformer 后端，默认 npu；Token2Wav 仍在 CPU")
     p.add_argument("--tts-gpu-layers",type=int,default=99,metavar="N",
                    help="TTS Transformer 卸载层数，默认 99；仅用于 npu，必须大于 0")
+    p.add_argument("--contention",choices=contention.MODES,default="off",
+                   help="run/quickstart/smoke 的争用分析。trace 保持并发，tts/apm/voc/all 与 LLM 错峰")
+    p.add_argument("--ddr-counter",action="append",default=[],metavar="/sys/PATH",
+                   help="可选，厂商提供的单调累计 DDR 字节计数器，总量一个或读写各一个")
+    p.add_argument("--result-dir",type=Path,help="smoke 的新结果目录，默认 results/时间")
     args=p.parse_args()
+    if args.contention != "off" and args.action not in ("run","quickstart","smoke"):
+        p.error("--contention 仅用于 run/quickstart/smoke")
+    try:
+        measurement_config(args.contention,args.ddr_counter)
+    except RuntimeError as e:
+        p.error(str(e))
+    if args.result_dir and (args.action != "smoke" or args.result_dir.exists()):
+        p.error("--result-dir 仅用于 smoke，请指定尚不存在的目录")
     if args.tts_backend == "npu" and not (0 < args.tts_gpu_layers <= 2147483647):
         p.error("NPU TTS 的 --tts-gpu-layers 必须是正整数")
     if args.serial: ADB.extend(["-s",args.serial])
@@ -462,13 +545,27 @@ def main():
               tts_backend=args.tts_backend, tts_gpu_layers=args.tts_gpu_layers)
     if a in ("run","smoke","quickstart"):
         try:
-            key=start(args.single, args.tts_backend, args.tts_gpu_layers)
+            key=start(args.single, args.tts_backend, args.tts_gpu_layers, args.contention, args.ddr_counter)
             if a=="smoke":
+                out = args.result_dir or ROOT/"results"/time.strftime("%Y%m%d-%H%M%S")
+                report = None
                 try:
                     with bridge(key) as http:
-                        smoke(http,ROOT/"results"/time.strftime("%Y%m%d-%H%M%S"))
-                finally: stop()
+                        report = smoke(http,out)
+                finally:
+                    try:
+                        if args.contention != "off":
+                            try:
+                                capture(out,args.serial,args.contention,report)
+                            except Exception as error:
+                                if report is not None:
+                                    raise
+                                print("原始回放失败，额外诊断采集也失败",error,file=sys.stderr)
+                    finally:
+                        stop()
             else: launch(key)
+        except TraceIncomplete:
+            raise
         except Exception:
             print("请先用 python3 scripts/phone.py logs --full > service.log 保存完整错误和启动信息；"
                   "再次 run 会覆盖手机日志，重试前先执行 stop。",file=sys.stderr)
@@ -476,5 +573,8 @@ def main():
 
 if __name__=="__main__":
     try: main()
+    except TraceIncomplete as exc:
+        print(exc,file=sys.stderr)
+        sys.exit(TRACE_INCOMPLETE)
     except (RuntimeError,OSError,ValueError,subprocess.SubprocessError,HTTPException) as exc:
         sys.exit(f"操作失败，{exc}")

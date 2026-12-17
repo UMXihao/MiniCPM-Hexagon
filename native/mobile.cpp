@@ -1,6 +1,11 @@
 // One local duplex conversation per process. No remote paths or model URLs.
 #include "common.h"
 #include "omni.h"
+#include "phone_contention.hpp"
+#ifdef PHONE_HTP
+#include "ggml-cpu.h"
+#include "phone_hooks.hpp"
+#endif
 #include "cpp-httplib/httplib.h"
 #include "nlohmann/json.hpp"
 #include <algorithm>
@@ -41,7 +46,7 @@ static uint64_t duplex_htp_matmul_usec(int) { return 0; }
 #endif
 
 // Embedded in /state and the ELF so phone.py cannot deploy the old CPU-only build.
-static constexpr const char * phone_build = "PHONE_TTS_NPU_V2_VTCM";
+static constexpr const char * phone_build = "PHONE_TTS_NPU_V3_CONTENTION";
 
 struct PhoneBackends {
     int llm_sessions = 0;
@@ -49,6 +54,7 @@ struct PhoneBackends {
     int tts_session = -1;
     int tts_layers = 0;
     std::string tts_device = "cpu";
+    phone_resource::Mode mode = phone_resource::OFF;
 };
 
 #ifdef PHONE_HTP
@@ -65,6 +71,7 @@ static int env_int(const char * name, int fallback, int low, int high) {
 
 static PhoneBackends phone_backends() {
     PhoneBackends config;
+    config.mode = phone_resource::parse_mode(std::getenv("OMNI_CONTENTION"));
     config.npu_sessions = env_int("GGML_HEXAGON_NDEV", 2, 1, 3);
     config.llm_sessions = env_int("OMNI_LLM_NDEV", config.npu_sessions == 1 ? 1 : 2, 1, 2);
     const char * requested = std::getenv("OMNI_TTS_DEVICE");
@@ -183,6 +190,26 @@ struct Call {
             {"tts_htp_us",duplex_htp_matmul_usec(execution.tts_session)},
             {"tts_npu_verified",execution.tts_session >= 0 &&
                 duplex_htp_matmul_count(execution.tts_session) > 0}};
+        state["contention_mode"] = phone_resource::mode_name(execution.mode);
+        if (execution.mode != phone_resource::OFF) {
+            auto & resources = phone_resource::registry();
+            std::lock_guard<std::mutex> guard(resources.mu);
+            state["ddr_counters"] = resources.ddr.count;
+            state["unassigned_batches"] = resources.unassigned;
+            state["measured_in_flight"] = std::count_if(resources.active,
+                resources.active+phone_resource::COUNT, [](const auto * s) { return s != nullptr; });
+            for (int i = 0; i < phone_resource::COUNT; ++i)
+                state["measured_calls"][phone_resource::name(phone_resource::Module(i))] = resources.finished[i];
+            for (int i = 0; i < execution.npu_sessions; ++i) {
+                const auto & d = resources.devices[i];
+                state["measured_htp"]["HTP"+std::to_string(i)] = {
+                    {"batches",d.batches},{"mm_bytes",d.bytes},{"mm_us",d.us},
+                    {"q4_bytes",d.qbytes},{"q4_us",d.qus},{"requested",d.requested},
+                    {"granted",d.granted},{"acquires",d.acquires},{"acquire_us",d.acquire_us},
+                    {"longest_us",d.longest_us},{"callbacks",d.callbacks},{"releases",d.releases},
+                    {"hvx_peak",d.hvx_peak},{"hvx_ops",d.hvx_ops},{"ddr_ops",d.ddr_ops}};
+            }
+        }
         return state.dump(-1,' ',false,json::error_handler_t::replace);
     }
     void output(const float * data, int n, int rate, bool /*final*/) {
@@ -278,6 +305,8 @@ struct Call {
 #ifdef PHONE_HTP
         const auto config = phone_backends();
         const int count = config.llm_sessions;
+        if (config.mode != phone_resource::OFF)
+            phone_resource::registry().ddr.configure(std::getenv("OMNI_DDR_COUNTERS"));
 #else
         const PhoneBackends config;
         const int count = 0;
@@ -334,6 +363,7 @@ struct Call {
         std::lock_guard<std::mutex> g(mu);
         sessions=count;
         execution=config;
+        phone_resource::start(config.mode, ctx->ctx_llama, ctx->ctx_tts_llama, count, config.tts_session);
         backend=count==2 ? "Hexagon · HTP0 + HTP1" : count==1 ? "Hexagon · HTP0" : "CPU · 开发测试";
         backend += " · TTS " + config.tts_device;
         ready=true;

@@ -11,6 +11,10 @@ import shlex
 import statistics
 import subprocess
 import sys
+if __package__:
+    from . import contention
+else:
+    import contention
 
 BASE = "/data/local/tmp/minicpm45-v81"
 ROW = re.compile(r"PHONE_(FRAME|READY|COST|STAGE|ENCODER|VOC|REJECT)\s+")
@@ -40,7 +44,7 @@ def device_log(diag, serial):
     base = BASE + ("-diag" if diag else "")
     adb = [os.environ.get("ADB","adb")] + (["-s",serial] if serial else [])
     # Do not fetch session.key, generated text, or arbitrary log lines.
-    pattern = r"PHONE_(FRAME|READY|COST|STAGE|ENCODER|VOC|REJECT) |\[prof\] (encoder|llm) |" + DIAGNOSTIC_PATTERN
+    pattern = r"PHONE_(FRAME|READY|COST|STAGE|ENCODER|VOC|REJECT|RESOURCE_CONFIG|SPAN|DSP) |\[prof\] (encoder|llm) |" + DIAGNOSTIC_PATTERN
     script = rf"""cd {base} && test -r service.log || exit 2
 grep -E {shlex.quote(pattern)} service.log
 if [ -r service.pid ]; then
@@ -126,7 +130,8 @@ def analyze(log):
             voc.append(d)
         elif typ=="REJECT":
             reject.append(d)
-    if not frames and not diagnostics:
+    resource = contention.analyze(log)
+    if not frames and not diagnostics and not resource:
         raise ValueError("未找到完整的 PHONE_FRAME。请先运行一次会话并等待处理完输入。")
     rows=[]
     for i,f in sorted(frames.items()):
@@ -162,12 +167,11 @@ def analyze(log):
             "speak":group([r for r in rows if r["speak"]])}
     data={"groups":groups,"profiler":{k:summary(v) for k,v in prof.items()},"frames":rows,
           "rejections":reject,"vocoder":voc,"device_snapshot":system,"diagnostics":diagnostics}
+    if resource:
+        data["contention"] = resource
     audio_samples=sum(x["samples"] for x in voc)
     if audio_samples:
         data["voc_rtf"]=round(24*sum(x["ms"] for x in voc)/audio_samples,4)
-        for x in voc:
-            print("every voc:", x["ms"], "every sample:", x["samples"])
-        print("VOC_RTF: ", 24*sum(x["ms"] for x in voc) , "/" , audio_samples)
     both=[r for r in rows if "q4_ops" in r and "q4_m_lt_32" in r and r["q4_ops"]>0]
     if both:
         data["q4_short_fraction"]=round(sum(r["q4_m_lt_32"] for r in both)/sum(r["q4_ops"] for r in both),5)
@@ -176,6 +180,7 @@ def analyze(log):
 
 def show(d):
     rows=d["frames"]
+    contention.show(d.get("contention"))
     if d["diagnostics"]:
         print("启动配置、后端及错误日志")
         for record in d["diagnostics"]:
